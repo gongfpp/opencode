@@ -80,7 +80,10 @@ impl App {
                 prompt: Some(prompt.clone()),
                 started: already_started.then_some(now),
             });
-            self.stops.init_held_epoch(&sid, &prompt, default_min, default_accepted);
+            let accepted = self.stops.init_held_epoch(&sid, &prompt, default_min, default_accepted);
+            if accepted {
+                cancel_accepted_hold(self, &sid, &prompt);
+            }
             if already_started && rune::Tracked::untracked(&self.running).contains(&sid) {
                 self.running.remove(&sid);
             }
@@ -281,12 +284,27 @@ pub(crate) fn is_pending_promotion(unsent: &SendLog, pid: &str) -> bool {
 pub(crate) fn note_idle_send_accepted(s: &mut App, sid: &str, prompt_id: &str) {
     let min_epoch = {
         let stops = rune::Tracked::untracked(&s.stops);
-        if !stops.needs_idle_send_accepted(sid, prompt_id) {
-            return;
-        }
-        stops.active_sync.current_epoch().wrapping_add(1)
+        stops
+            .needs_idle_send_accepted(sid, prompt_id)
+            .then(|| stops.active_sync.current_epoch().wrapping_add(1))
     };
-    s.stops.mark_idle_send_accepted(sid, prompt_id, min_epoch);
+    if let Some(min_epoch) = min_epoch {
+        s.stops.mark_idle_send_accepted(sid, prompt_id, min_epoch);
+    }
+    cancel_accepted_hold(s, sid, prompt_id);
+}
+
+/// Withdraws a held prompt once the server accepts it without having delivered it yet.
+fn cancel_accepted_hold(s: &mut App, sid: &str, prompt_id: &str) {
+    if !rune::Tracked::untracked(&s.stops).holding(sid, prompt_id) {
+        return;
+    }
+    let now = *s.now_ms;
+    for effect in s.stops.step(sid, Event::Accepted { now }) {
+        if effect == Effect::Cancel {
+            s.write(Write::Cancel { session: sid.to_owned(), item: prompt_id.to_owned() });
+        }
+    }
 }
 
 /// Drops unpromoted idle sends for sessions absent from the authoritative (pre-filter) active set
@@ -342,14 +360,15 @@ pub(crate) fn reconcile_held_stops(
 /// Clears an unpromoted idle send and settles (or defers) any matching held stop once a server
 /// page proves it already landed in the transcript.
 pub(crate) fn reconcile_page(s: &mut App, sid: &str, messages: &[Message]) -> bool {
-    let (idle_hit, held_hit, server_running, synced, fresh) = {
+    let (idle_hit, held_hit, cancelling, server_running, synced, fresh) = {
         let stops = rune::Tracked::untracked(&s.stops);
         let has_msg = |pid: &str| messages.iter().any(|m| m.id() == pid);
         let idle = stops.idle_send(sid).filter(|pid| has_msg(pid)).map(str::to_owned);
         let held = stops.held_prompt(sid).filter(|pid| has_msg(pid)).map(str::to_owned);
+        let cancelling = stops.is_cancelling(sid);
         let synced = stops.active_sync.synced();
         let fresh = synced && stops.held_epoch_reached(sid);
-        (idle, held, stops.held_server_running(sid), synced, fresh)
+        (idle, held, cancelling, stops.held_server_running(sid), synced, fresh)
     };
     if idle_hit.is_none() && held_hit.is_none() {
         return false;
@@ -360,7 +379,10 @@ pub(crate) fn reconcile_page(s: &mut App, sid: &str, messages: &[Message]) -> bo
         changed = true;
     }
     if let Some(pid) = held_hit.as_deref() {
-        if !synced {
+        if cancelling {
+            send_settled(s, sid, pid);
+            changed = true;
+        } else if !synced {
             changed |= s.stops.mark_held_page_promoted(sid, pid);
         } else if rune::Tracked::untracked(&s.running).contains(sid) || server_running {
             send_settled(s, sid, pid);
@@ -479,6 +501,11 @@ pub fn poll(s: &mut App) -> bool {
                     if still_in_flight {
                         let why = if crate::reconnect::down(s) { opencode_i18n::t!("rune.stop.unreachable") } else { opencode_i18n::t!("rune.stop.unconfirmed") };
                         crate::status_toast::fail(s, why, "");
+                    }
+                }
+                Effect::Cancel => {
+                    if let Some(pid) = held_prompt.as_deref() {
+                        s.write(Write::Cancel { session: sid.clone(), item: pid.to_owned() });
                     }
                 }
                 Effect::Interrupt(_) | Effect::Resume { failed: true } => {}

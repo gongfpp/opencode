@@ -15,8 +15,10 @@ use rune::time::Instant;
 
 /// How long the server has to confirm a stop before the run shows again.
 pub const CONFIRM_SECS: f64 = 5.0;
-/// How long a stop waits for an in-flight prompt to settle and be promoted before expiring.
+/// How long a stop waits for an in-flight prompt to settle, be accepted, or expire.
 pub const HOLD_SECS: f64 = 15.0;
+/// How long a stop waits for the server to confirm cancelling an accepted, undelivered prompt.
+pub const CANCEL_SECS: f64 = 5.0;
 /// How long an accepted unpromoted idle send stays tracked after a predecessor execution fails
 /// without a successor starting, preserving successor stop-hold without sticking busy forever.
 pub const POST_FAIL_GRACE_SECS: f64 = 5.0;
@@ -69,7 +71,7 @@ enum Stop {
     /// server confirms within `CONFIRM_SECS`; `attempt` is its interrupt's.
     Asked { at: i64, attempt: Attempt, prompt: Option<String>, started: Option<i64> },
     /// Held at `at` (wall milliseconds) while `prompt` is still being accepted and promoted,
-    /// until it settles or expires after `HOLD_SECS`.
+    /// until it is accepted, settles, or expires after `HOLD_SECS`.
     Holding {
         at: i64,
         prompt: Option<String>,
@@ -83,6 +85,9 @@ enum Stop {
         /// Whether `min_active_epoch` was already refreshed on the first transition to `Accepted`.
         accepted: bool,
     },
+    /// Withdrawing an accepted, still-undelivered `prompt` at `at` (wall milliseconds). Delivery
+    /// settles the stop into an interrupt; no answer expires it after [`CANCEL_SECS`].
+    Cancelling { at: i64, prompt: Option<String>, started: Option<i64> },
     /// Retire on the next poll, even if no final step event ever arrives.
     Confirmed { prompt: Option<String> },
 }
@@ -91,18 +96,21 @@ enum Stop {
 pub enum Event {
     /// Stop pressed, at `now` (wall milliseconds).
     Pressed { now: i64, prompt: Option<String> },
-    /// Stop pressed while `prompt` is still in flight; hold until settled or `HOLD_SECS` elapses.
+    /// Stop pressed while `prompt` is still in flight; hold until it is accepted, settles, or
+    /// `HOLD_SECS` elapses.
     /// `started` is `Some` when `session.execution.started` already arrived before promotion.
     Hold { now: i64, prompt: Option<String>, started: Option<i64> },
     /// The held prompt settled and was promoted at `now`; send the interrupt and start `CONFIRM_SECS`.
     SendSettled { now: i64 },
-    /// The held prompt was definitely rejected or never sent; drop the hold silently.
+    /// The held prompt was accepted while still undelivered; withdraw it before it can run.
+    Accepted { now: i64 },
+    /// The held prompt was definitely rejected, cancelled, or never sent; drop the hold silently.
     SendFailed,
     /// The run ended, or the server said it was already idle.
     Confirmed,
     /// Its interrupt failed (`attempt`'s answer).
     Failed { attempt: Attempt },
-    /// `now` is past its confirmation or hold window.
+    /// `now` is past its confirmation, hold, or cancellation window.
     Due { now: i64 },
     /// A start raced the interrupt; keep its timestamp until a delivery proves ownership.
     Started(i64),
@@ -121,9 +129,11 @@ pub enum Effect {
     /// The stop is undone: the run shows again; `failed` says the interrupt failed rather than
     /// went unconfirmed.
     Resume { failed: bool },
-    /// The held prompt never settled within `HOLD_SECS`: clear the hold without inserting into
-    /// `running`, since the server may never have received the prompt.
+    /// The held prompt never settled, or its cancellation got no answer in time: clear the hold
+    /// without inserting into `running`, since the server may never have received the prompt.
     HoldExpired,
+    /// Withdraw an accepted, undelivered held prompt from the server inbox before it can run.
+    Cancel,
 }
 
 /// Whether a wrapping monotonic `ActiveSync` epoch `snapshot` is at or after `min`.
@@ -147,6 +157,7 @@ fn remaining_secs(stop: &Stop, now_ms: i64) -> Option<f64> {
     let (at, limit) = match *stop {
         Stop::Asked { at, .. } => (at, CONFIRM_SECS),
         Stop::Holding { at, .. } => (at, HOLD_SECS),
+        Stop::Cancelling { at, .. } => (at, CANCEL_SECS),
         Stop::Confirmed { .. } => return None,
     };
     Some(remaining_limit(at, now_ms, limit))
@@ -172,12 +183,12 @@ fn step(stop: &mut Option<Stop>, seq: &mut Seq, event: Event) -> Effects<Effect>
             });
             Effects::none()
         }
-        (Some(Stop::Holding { prompt, started, .. }), Event::SendSettled { now }) => {
+        (Some(Stop::Holding { prompt, started, .. } | Stop::Cancelling { prompt, started, .. }), Event::SendSettled { now }) => {
             let attempt = seq.next();
             *stop = Some(Stop::Asked { at: now, attempt, prompt, started });
             Effects::one(Effect::Interrupt(attempt))
         }
-        (Some(Stop::Holding { .. }), Event::SendFailed) => Effects::none(),
+        (Some(Stop::Holding { .. } | Stop::Cancelling { .. }), Event::SendFailed) => Effects::none(),
         (Some(Stop::Asked { at, attempt, prompt, .. }), Event::Started(started)) => {
             *stop = Some(Stop::Asked { at, attempt, prompt, started: Some(started) });
             Effects::none()
@@ -194,6 +205,10 @@ fn step(stop: &mut Option<Stop>, seq: &mut Seq, event: Event) -> Effects<Effect>
             });
             Effects::none()
         }
+        (Some(Stop::Cancelling { at, prompt, .. }), Event::Started(started)) => {
+            *stop = Some(Stop::Cancelling { at, prompt, started: Some(started) });
+            Effects::none()
+        }
         (Some(Stop::Asked { prompt, .. }), Event::Confirmed) => {
             *stop = Some(Stop::Confirmed { prompt });
             Effects::none()
@@ -206,7 +221,20 @@ fn step(stop: &mut Option<Stop>, seq: &mut Seq, event: Event) -> Effects<Effect>
             *stop = None;
             Effects::one(Effect::Resume { failed: false })
         }
-        (Some(Stop::Holding { at, .. }), Event::Due { now }) if is_due(at, now, HOLD_SECS) => {
+        (Some(Stop::Holding { prompt: Some(prompt), started, .. }), Event::Accepted { now }) => {
+            *stop = Some(Stop::Cancelling { at: now, prompt: Some(prompt), started });
+            Effects::one(Effect::Cancel)
+        }
+        (Some(Stop::Holding { at, prompt, started, accepted, .. }), Event::Due { now }) if is_due(at, now, HOLD_SECS) => {
+            if accepted && prompt.is_some() {
+                *stop = Some(Stop::Cancelling { at: now, prompt, started });
+                Effects::one(Effect::Cancel)
+            } else {
+                *stop = None;
+                Effects::one(Effect::HoldExpired)
+            }
+        }
+        (Some(Stop::Cancelling { at, .. }), Event::Due { now }) if is_due(at, now, CANCEL_SECS) => {
             *stop = None;
             Effects::one(Effect::HoldExpired)
         }
@@ -226,7 +254,7 @@ impl StopMachine {
         for (sid, stop) in &self.by {
             total = total.saturating_add(sid.capacity());
             let prompt = match stop {
-                Stop::Asked { prompt, .. } | Stop::Holding { prompt, .. } | Stop::Confirmed { prompt } => prompt.as_ref(),
+                Stop::Asked { prompt, .. } | Stop::Holding { prompt, .. } | Stop::Cancelling { prompt, .. } | Stop::Confirmed { prompt } => prompt.as_ref(),
             };
             if let Some(p) = prompt {
                 total = total.saturating_add(p.capacity());
@@ -253,23 +281,28 @@ impl StopMachine {
 
     /// Stopped and not confirmed yet: a resync mustn't bring it back.
     pub fn pending(&self, sid: &str) -> bool {
-        matches!(self.by.get(sid), Some(Stop::Asked { .. } | Stop::Holding { .. }))
+        matches!(self.by.get(sid), Some(Stop::Asked { .. } | Stop::Holding { .. } | Stop::Cancelling { .. }))
     }
 
     /// Whether `sid` currently holds a stop waiting on an in-flight prompt.
     pub fn is_holding(&self, sid: &str) -> bool {
-        matches!(self.by.get(sid), Some(Stop::Holding { .. }))
+        matches!(self.by.get(sid), Some(Stop::Holding { .. } | Stop::Cancelling { .. }))
+    }
+
+    /// Whether `sid` is waiting for the server to confirm cancelling its undelivered prompt.
+    pub fn is_cancelling(&self, sid: &str) -> bool {
+        matches!(self.by.get(sid), Some(Stop::Cancelling { .. }))
     }
 
     /// Whether `sid` holds a stop whose execution start has already been observed.
     pub fn has_started_hold(&self, sid: &str) -> bool {
-        matches!(self.by.get(sid), Some(Stop::Holding { started: Some(_), .. }))
+        matches!(self.by.get(sid), Some(Stop::Holding { started: Some(_), .. } | Stop::Cancelling { started: Some(_), .. }))
     }
 
     /// Returns the prompt ID of `sid`'s held stop, if any.
     pub fn held_prompt(&self, sid: &str) -> Option<&str> {
         match self.by.get(sid) {
-            Some(Stop::Holding { prompt, .. }) => prompt.as_deref(),
+            Some(Stop::Holding { prompt, .. } | Stop::Cancelling { prompt, .. }) => prompt.as_deref(),
             _ => None,
         }
     }
@@ -320,7 +353,7 @@ impl StopMachine {
         prompt: &str,
         default_min_epoch: u64,
         default_accepted: bool,
-    ) {
+    ) -> bool {
         let (min_epoch, is_accepted) = match self.unpromoted_idle.get(sid) {
             Some(entry) if entry.prompt.as_str() == prompt => {
                 if !entry.accepted && default_accepted {
@@ -336,7 +369,9 @@ impl StopMachine {
         {
             *min_active_epoch = min_epoch;
             *accepted = is_accepted;
+            return is_accepted;
         }
+        false
     }
 
     /// Records the latest completed `Incoming::Active` snapshot epoch (wrap-safe max).
@@ -499,10 +534,11 @@ impl StopMachine {
     }
 
     pub fn step(&mut self, sid: &str, event: Event) -> Effects<Effect> {
-        let drop_idle = matches!(
-            (&event, self.by.get(sid)),
-            (Event::Due { now }, Some(Stop::Holding { at, started: Some(_), .. })) if is_due(*at, *now, HOLD_SECS)
-        );
+        let drop_idle = match (&event, self.by.get(sid)) {
+            (Event::Due { now }, Some(Stop::Holding { at, started: Some(_), .. })) if is_due(*at, *now, HOLD_SECS) => true,
+            (Event::Due { now }, Some(Stop::Cancelling { at, .. })) if is_due(*at, *now, CANCEL_SECS) => true,
+            _ => false,
+        };
         let mut stop = self.by.remove(sid);
         let effects = step(&mut stop, &mut self.seq, event);
         if let Some(stop) = stop { self.by.insert(sid.to_owned(), stop); }
@@ -523,7 +559,7 @@ impl StopMachine {
     pub fn resumed(&mut self, sid: &str, message: Option<&str>, now: i64) -> Option<i64> {
         let (prompt, started) = match self.by.get(sid)? {
             Stop::Asked { prompt, started, .. } => (prompt, *started),
-            Stop::Holding { .. } => return None,
+            Stop::Holding { .. } | Stop::Cancelling { .. } => return None,
             Stop::Confirmed { prompt } => (prompt, None),
         };
         if message.is_some() && message == prompt.as_deref() {
@@ -569,8 +605,9 @@ impl StopMachine {
             match *stop {
                 Stop::Asked { at, .. } if is_due(at, now_ms, CONFIRM_SECS) => return Readiness::ReadyNow,
                 Stop::Holding { at, .. } if is_due(at, now_ms, HOLD_SECS) => return Readiness::ReadyNow,
+                Stop::Cancelling { at, .. } if is_due(at, now_ms, CANCEL_SECS) => return Readiness::ReadyNow,
                 Stop::Confirmed { .. } => return Readiness::ReadyNow,
-                Stop::Asked { .. } | Stop::Holding { .. } => {
+                Stop::Asked { .. } | Stop::Holding { .. } | Stop::Cancelling { .. } => {
                     if let Some(left) = remaining_secs(stop, now_ms) {
                         earliest = Some(earliest.map_or(left, |e| e.min(left)));
                     }
@@ -597,8 +634,9 @@ impl StopMachine {
             match *stop {
                 Stop::Asked { at, .. } if is_due(at, now_ms, CONFIRM_SECS) => due.push(sid.clone()),
                 Stop::Holding { at, .. } if is_due(at, now_ms, HOLD_SECS) => due.push(sid.clone()),
+                Stop::Cancelling { at, .. } if is_due(at, now_ms, CANCEL_SECS) => due.push(sid.clone()),
                 Stop::Confirmed { .. } => closing.push(sid.clone()),
-                Stop::Asked { .. } | Stop::Holding { .. } => {}
+                Stop::Asked { .. } | Stop::Holding { .. } | Stop::Cancelling { .. } => {}
             }
         }
         (due, closing)
@@ -610,7 +648,7 @@ impl StopMachine {
         let ended: Vec<String> = self
             .by
             .iter()
-            .filter(|&(id, stop)| !matches!(stop, Stop::Holding { .. }) && !active.contains(id))
+            .filter(|&(id, stop)| !matches!(stop, Stop::Holding { .. } | Stop::Cancelling { .. }) && !active.contains(id))
             .map(|(id, _)| id.clone())
             .collect();
         for id in ended {
