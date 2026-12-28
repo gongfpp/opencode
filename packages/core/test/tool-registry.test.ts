@@ -280,6 +280,38 @@ describe("Tool", () => {
     }),
   )
 
+  it.effect("registers tools whose Effect schemas are wrapped as Standard Schemas", () =>
+    Effect.gen(function* () {
+      const service = yield* Tool.Service
+      yield* transform(service, {
+        increment: {
+          name: "increment",
+          description: "Increment a number",
+          input: Schema.toStandardSchemaV1(Schema.Struct({ value: Schema.NumberFromString })),
+          output: Schema.toStandardSchemaV1(Schema.NumberFromString),
+          execute: ({ value }) => Effect.succeed({ output: value + 1, content: `${value + 1}` }),
+          options: { codemode: false },
+        },
+      })
+      const snapshot = yield* service.snapshot()
+      const registered = snapshot.definitions.find((tool) => tool.name === "increment")
+      expect(registered?.inputSchema).toEqual({
+        type: "object",
+        properties: { value: { type: "string" } },
+        required: ["value"],
+        additionalProperties: false,
+      })
+      expect(registered?.outputSchema).toEqual({ type: "string" })
+      expect(
+        (yield* snapshot.execute({
+          sessionID,
+          ...identity,
+          call: { type: "tool-call", id: "call-increment", name: "increment", input: { value: "41" } },
+        })).output,
+      ).toBe("42")
+    }),
+  )
+
   it.effect("skips invalid updates without dropping the existing definition", () =>
     Effect.gen(function* () {
       const service = yield* Tool.Service

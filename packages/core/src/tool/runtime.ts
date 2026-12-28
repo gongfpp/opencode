@@ -306,11 +306,7 @@ const inputJsonSchema = (schema: Tool.ValueSchema<any>): JsonSchema.JsonSchema =
   if (schema === undefined || schema === null) return {}
   if (isStandardSchema(schema)) return cached(inputJsonSchemas, schema, () => standardJsonSchema(schema, "input"))
   if (!Schema.isSchema(schema)) return schema
-  return cached(
-    inputJsonSchemas,
-    schema,
-    () => emptyInputJsonSchema(schema) ?? withProperties(schema, toJsonSchema(schema)),
-  )
+  return cached(inputJsonSchemas, schema, () => effectInputJsonSchema(schema))
 }
 
 // Inputs with no fields, such as `Record(String, Unknown)` or `StructWithRest(Struct({}), [Record(...)])`, emit an object
@@ -336,6 +332,9 @@ const emptyInputJsonSchema = (schema: Schema.Top): JsonSchema.JsonSchema | undef
 
 const annotationKeywords = new Set(["title", "description", "default", "examples", "readOnly", "writeOnly"])
 
+const effectInputJsonSchema = (schema: Schema.Top): JsonSchema.JsonSchema =>
+  emptyInputJsonSchema(schema) ?? withProperties(schema, toJsonSchema(schema))
+
 const outputJsonSchema = (schema: Tool.ValueSchema<any>): JsonSchema.JsonSchema => {
   if (isStandardSchema(schema)) return cached(outputJsonSchemas, schema, () => standardJsonSchema(schema, "output"))
   return Schema.isSchema(schema) ? cached(outputJsonSchemas, schema, () => toJsonSchema(schema)) : schema
@@ -344,6 +343,7 @@ const outputJsonSchema = (schema: Tool.ValueSchema<any>): JsonSchema.JsonSchema 
 const standardJsonSchema = (schema: StandardSchemaV1<any, any>, io: "input" | "output"): JsonSchema.JsonSchema => {
   if (isStandardJSONSchema(schema)) return schema["~standard"].jsonSchema[io]({ target: "draft-2020-12" })
   if (schema instanceof $ZodType) return toJSONSchema(schema, { target: "draft-2020-12", io })
+  if (Schema.isSchema(schema)) return io === "input" ? effectInputJsonSchema(schema) : toJsonSchema(schema)
   throw new Error(`Schema vendor "${schema["~standard"].vendor}" does not support JSON Schema conversion`)
 }
 
